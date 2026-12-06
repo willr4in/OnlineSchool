@@ -5,14 +5,17 @@ import json
 import platform
 import random
 import tracemalloc
+from collections.abc import Callable
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
 from school_lab.adapters.sources import JSONLSource, load_assignments
-from school_lab.app import build_application
+from school_lab.app import Application, build_application
 from school_lab.domain.models import Assignment
+from school_lab.services.similarity import SimilarityReport, similarity_config_hash
+from school_lab.services.token_index import INDEX_VERSION, QUERY_TOKEN_LIMIT
 
 DATA = Path(__file__).resolve().parents[1] / "data"
 
@@ -43,31 +46,62 @@ def write_corpus(path: Path, size: int, seed: int, assignment: Assignment) -> No
             handle.write(json.dumps(sample, ensure_ascii=False) + "\n")
 
 
-def run(path: Path, assignment: Assignment, k: int) -> int:
+def load_application(path: Path, assignment: Assignment) -> Application:
     app = build_application({assignment.assignment_id: assignment})
     summary = app.import_from(JSONLSource(path))
     if summary.errors or summary.duplicate:
         raise RuntimeError(f"Ошибка синтетического корпуса: {summary.to_dict()}")
-    return app.compare("load-0", k=k).compared_count
+    return app
 
 
-def measure(path: Path, assignment: Assignment, k: int, repeats: int) -> dict[str, int | float]:
+def measure(
+    run: Callable[[], SimilarityReport], repeats: int, *, memory: bool,
+) -> tuple[SimilarityReport, dict[str, int | float]]:
     times: list[float] = []
     peaks: list[int] = []
     for _ in range(repeats):
         started = perf_counter()
-        compared = run(path, assignment, k)
+        report = run()
         times.append(perf_counter() - started)
-        tracemalloc.start()
-        try:
-            run(path, assignment, k)
-            peaks.append(tracemalloc.get_traced_memory()[1])
-        finally:
-            tracemalloc.stop()
-    return {
-        "compared": compared,
+        if memory:
+            tracemalloc.start()
+            try:
+                run()
+                peaks.append(tracemalloc.get_traced_memory()[1])
+            finally:
+                tracemalloc.stop()
+    result: dict[str, int | float] = {
+        "compared": report.compared_count,
         "median_wall_seconds": median(times),
-        "median_peak_bytes": median(peaks),
+    }
+    if peaks:
+        result["median_peak_bytes"] = median(peaks)
+    return report, result
+
+
+def compare_strategies(path: Path, assignment: Assignment, k: int, repeats: int) -> dict[str, object]:
+    _, cold_full = measure(lambda: load_application(path, assignment).compare("load-0", k=k), repeats, memory=True)
+    _, cold_index = measure(
+        lambda: load_application(path, assignment).compare("load-0", k=k, use_index=True), repeats, memory=True,
+    )
+    app = load_application(path, assignment)
+    query = app.repository.get("load-0")
+    assert query is not None
+    service = app.similarity_service
+    index = service.build_index(assignment, app.repository)
+    reference, warm_full = measure(lambda: app.compare("load-0", k=k), repeats, memory=False)
+    found, warm_index = measure(
+        lambda: service.top_matches(query, assignment, (), k=k, index=index), repeats, memory=False,
+    )
+    expected_ids = {match.candidate_id for match in reference.matches}
+    found_ids = {match.candidate_id for match in found.matches}
+    retained = len(expected_ids & found_ids)
+    return {
+        "cold": {"full_scan": cold_full, "token_index": cold_index},
+        "warm": {"full_scan": warm_full, "token_index": warm_index},
+        "candidate_recall": retained / len(expected_ids) if expected_ids else None,
+        "retained_candidates": retained,
+        "reference_candidates": len(expected_ids),
     }
 
 
@@ -87,7 +121,7 @@ def main() -> None:
         path = Path(directory) / "load.jsonl"
         for size in args.sizes:
             write_corpus(path, size, args.seed, assignment)
-            results.append({"size": size, **measure(path, assignment, args.top_k, args.repeats)})
+            results.append({"size": size, **compare_strategies(path, assignment, args.top_k, args.repeats)})
     print(json.dumps({
         "python": platform.python_version(),
         "platform": platform.platform(),
@@ -95,8 +129,11 @@ def main() -> None:
         "seed": args.seed,
         "repeats": args.repeats,
         "top_k": args.top_k,
-        "strategy": "full_scan",
-        "scope": "cold_jsonl_import_and_one_query",
+        "index_version": INDEX_VERSION,
+        "query_token_limit": QUERY_TOKEN_LIMIT,
+        "config_hash": similarity_config_hash(assignment),
+        "cold_scope": "new_application_import_and_one_query_including_index_build",
+        "warm_scope": "one_query_with_cached_features_and_prebuilt_index",
         "results": results,
     }, ensure_ascii=False, indent=2))
 

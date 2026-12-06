@@ -68,6 +68,10 @@ def token_similarity(left: TokenFeatures, right: TokenFeatures) -> float | None:
     return shared / union if union else None
 
 
+def needs_review(score: float | None, threshold: float | None) -> bool:
+    return score is not None and threshold is not None and score >= threshold
+
+
 def matching_evidence(submission_id: str, features: TokenFeatures, shared: Set[Gram]) -> tuple[Evidence, ...]:
     ranges: list[LineRange] = []
     for start, end in sorted({features.positions[gram] for gram in shared}):

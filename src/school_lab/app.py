@@ -70,9 +70,19 @@ class Application:
     def analyze(self, submission_id: str, analyzer_name: str) -> AnalysisReport:
         return self.analysis_service.run(submission_id, analyzer_name, self.context_for(submission_id))
 
-    def compare(self, submission_id: str, *, k: int) -> SimilarityReport:
+    def compare(
+        self,
+        submission_id: str,
+        *,
+        k: int,
+        use_index: bool = False,
+        review_threshold: float | None = None,
+    ) -> SimilarityReport:
         submission, assignment = self._submission_and_assignment(submission_id)
-        return self.similarity_service.top_matches(submission, assignment, self.repository, k=k)
+        index = self.similarity_service.build_index(assignment, self.repository) if use_index else None
+        return self.similarity_service.top_matches(
+            submission, assignment, self.repository, k=k, index=index, review_threshold=review_threshold,
+        )
 
 
 def build_application(

@@ -8,9 +8,11 @@ import pytest
 from school_lab.adapters.sources import JSONLSource, load_assignments
 from school_lab.app import build_application
 from school_lab.cli import main
+from school_lab.domain.errors import AnalysisFailure
 from school_lab.domain.similarity import token_features, token_similarity
 from school_lab.domain.validation import parse_submission
 from school_lab.services.similarity import SimilarityService
+from school_lab.services.token_index import INDEX_VERSION
 
 TEMPLATE = "from typing import Iterable\n"
 
@@ -86,6 +88,32 @@ def test_cache_changes_with_submission_and_template(raw_submission: dict[str, ob
     assert changed.matches[0].score == 0.0
 
 
+def test_index_filters_candidates_but_keeps_exact_score_and_evidence(
+    raw_submission: dict[str, object], data_dir: Path,
+) -> None:
+    query = replace(parse_submission(raw_submission), code=TEMPLATE + "answer = number + 17\n")
+    exact = replace(query, submission_id="exact", student_id="student-b")
+    unrelated = replace(query, submission_id="unrelated", student_id="student-c", code="import random\nrandom.seed(5)")
+    version = replace(query, submission_id="old-version")
+    other_assignment = replace(exact, submission_id="other", assignment_id="assignment-02")
+    assignment = load_assignments(data_dir / "assignments.json")[query.assignment_id]
+    service = SimilarityService()
+    corpus = [query, exact, unrelated, version, other_assignment]
+    index = service.build_index(assignment, corpus)
+    full = service.top_matches(query, assignment, corpus, k=5, review_threshold=1.0)
+    indexed = service.top_matches(query, assignment, (), k=5, index=index, review_threshold=1.0)
+
+    assert indexed.index_version == INDEX_VERSION
+    assert indexed.compared_count == 1 and full.compared_count == 2
+    assert indexed.same_student_versions == ("old-version",)
+    assert indexed.matches == full.matches[:1]
+    assert indexed.matches[0].candidate_id == "exact"
+    assert indexed.matches[0].score == 1.0 and indexed.matches[0].review_required
+    assert not full.matches[1].review_required
+    with pytest.raises(AnalysisFailure, match="конфигурации"):
+        service.top_matches(query, replace(assignment, allowed_template=""), (), k=5, index=index)
+
+
 def test_corpus_families_provenance_and_pair_labels(data_dir: Path) -> None:
     assignments = load_assignments(data_dir / "assignments.json")
     app = build_application(assignments)
@@ -151,3 +179,18 @@ def test_cli_compare_reports_top_k_and_existing_evidence_lines(
         *(match["evidence"] + match["candidate_template_evidence"] for match in report["matches"]),
     ):
         assert 1 <= item["start_line"] <= item["end_line"] <= line_counts[item["submission_id"]]
+
+
+def test_cli_compare_index_and_review_threshold(data_dir: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    arguments = [
+        "compare", str(data_dir / "submissions.jsonl"), "--assignments", str(data_dir / "assignments.json"),
+        "--submission-id", "sub-001", "--top-k", "3", "--index",
+    ]
+    assert main([*arguments, "--threshold", "0.95"]) == 0
+    report = json.loads(capsys.readouterr().out)["comparison"]
+    assert report["index_version"] == INDEX_VERSION
+    assert report["report_version"] == "2"
+    assert report["review_threshold"] == 0.95
+    assert report["matches"][0]["review_required"] is True
+    assert main([*arguments, "--threshold", "nan"]) == 2
+    assert json.loads(capsys.readouterr().err)["code"] == "invalid_threshold"

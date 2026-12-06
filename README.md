@@ -1,22 +1,27 @@
-# OnlineSchool - ЛР 1 «Приём работ и расширяемые анализаторы»
+# OnlineSchool - приём работ и анализ сходства
 
-Основа системы онлайн-школы: принимает сдачи лабораторных, валидирует их и запускает заменяемые анализаторы. Траектория  **Backend**, основной уровень.
+В ЛР 1 пакет принимает студенческие работы, проверяет их и запускает анализаторы.
+В ЛР 2 добавлен поиск похожих сдач по коду и сравнение полного перебора с токеновым индексом.
+Траектория **Backend**, основной уровень.
 
 ## Установка и проверка
 
-Нужен Python 3.12+.
+Нужен Python 3.12 или новее. Из корня репозитория установи пакет и собери учебный корпус ЛР 2.
+Файлы `data/lab2/` создаёт скрипт. Они нужны для полного прогона тестов.
 
 ```bash
-cd school-lab
 python3.12 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[dev]'
-python -m pytest        
+python scripts/build_similarity_corpus.py
+python -m pytest
 ruff check .
-mypy src                
+mypy src
 ```
 
 ## Запуск
+
+### ЛР 1. Приём работ и расширяемые анализаторы
 
 ```bash
 school-lab import data/submissions.jsonl            
@@ -27,20 +32,61 @@ school-lab analyze data/submissions.jsonl --assignments data/assignments.json --
 python examples/example.py     # 201 → 200 → 409, импорт с ошибками, третий анализатор
 ```
 
-Коды завершения CLI: `0` - всё успешно, `1` - есть ошибки отдельных строк/анализов
-(корректные записи при этом приняты), `2` - источник или файл заданий недоступен.
+### ЛР 2. Анализ сходства и оценка качества
+
+Если после клонирования папки `data/lab2/` ещё нет, создай её вместе с учебными данными:
+
+```bash
+python scripts/build_similarity_corpus.py
+```
+
+Скрипт создаёт три файла в `data/lab2/`:
+
+- `submissions.jsonl` - сдачи с исходным кодом для сравнения.
+- `manifest.jsonl` - происхождение сдач, семейства и разбиение на настройку и оценку.
+- `pairs.jsonl` - размеченные пары для подбора порога и оценки качества.
+
+```bash
+school-lab compare data/lab2/submissions.jsonl --assignments data/assignments.json \
+  --submission-id squares-loop-original --top-k 3 > similarity_report.json
+
+school-lab compare data/lab2/submissions.jsonl --assignments data/assignments.json \
+  --submission-id squares-loop-original --top-k 3 --index --threshold 0.47
+
+python scripts/evaluate_similarity.py
+python scripts/measure_similarity.py
+```
+
+В примере `compare` ищет до трёх похожих работ других студентов по тому же заданию
+и сохраняет ответ в `similarity_report.json`. Для каждой пары в отчёте есть оценка
+Жаккара и номера строк, по которым найдено сходство. Разрешённый шаблон указан
+отдельно. Другие сдачи того же студента по этому заданию перечислены
+в `same_student_versions`.
+
+По умолчанию используется полный перебор. С `--index` кандидаты отбираются по трём
+редким токенам исходной сдачи, затем для них считается та же оценка Жаккара.
+`--threshold` включает сигнал `review_required` для совпадений от заданного порога.
+Порог `0.47` выбран на учебном наборе настройки. Сигнал предназначен для ручного разбора.
+Результаты двух экспериментов сохранены в `experiments/`.
+
+Коды завершения CLI - `0` при успехе, `1` при ошибках обработки отдельных записей или анализа,
+`2` при ошибке параметров или невозможности загрузить данные.
 
 ## Архитектура
 
 ```
 src/school_lab/
   domain/                 чистый домен: нет Pydantic, HTTP, файлов, stdin
+    similarity.py         токеновые признаки и Jaccard
+    templates.py          общий поиск точного шаблона
     models.py             
     errors.py             
     validation.py         
     hashing.py            
     analysis.py           
   services/               сценарии приложения
+    similarity.py         кеш признаков и ранжирование top-k
+    token_index.py        отбор кандидатов по редким токенам
     ports.py              
     intake.py             
     analysis.py           
@@ -77,3 +123,9 @@ app = build_application(assignments, config=AppConfig(config_version="2"))  # д
 | `test_analyzers.py` | 57 | **общий контракт** обоих анализаторов на 12 сдачах; диапазоны evidence; отказ дефектных отчётов |
 | `test_analysis_service.py` | 9 | реестр, ошибка анализатора, дефектный отчёт, новый анализатор без правки сервиса |
 | `test_app.py` | 12 | сборка из конфигурации, **подмена источника in-memory**, независимость приложений, третий анализатор, сквозной сценарий, CLI `analyze` |
+| `test_similarity.py` | 14 | Жаккар, шаблон и evidence, top-k, кеш, индекс, порог, разбиение корпуса и CLI `compare` |
+
+## Отчёты
+
+- [ЛР 1 «Приём работ и расширяемые анализаторы»](REPORT.md)
+- [ЛР 2 «Анализ сходства и оценка качества»](REPORT_LAB2.md)

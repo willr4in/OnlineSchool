@@ -1,0 +1,99 @@
+{
+  "python": "3.12.3",
+  "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+  "assignment_id": "assignment-01",
+  "seed": 2026,
+  "repeats": 3,
+  "top_k": 5,
+  "index_version": "1.0",
+  "query_token_limit": 3,
+  "config_hash": "15f3fde7e6f71d7ab25d5c5d3576e4f59484626964c897c9bebece392c0ddb22",
+  "cold_scope": "new_application_import_and_one_query_including_index_build",
+  "warm_scope": "one_query_with_cached_features_and_prebuilt_index",
+  "results": [
+    {
+      "size": 100,
+      "cold": {
+        "full_scan": {
+          "compared": 99,
+          "median_wall_seconds": 0.01871400000527501,
+          "median_peak_bytes": 635517
+        },
+        "token_index": {
+          "compared": 68,
+          "median_wall_seconds": 0.01927301900286693,
+          "median_peak_bytes": 857056
+        }
+      },
+      "warm": {
+        "full_scan": {
+          "compared": 99,
+          "median_wall_seconds": 0.0017517179949209094
+        },
+        "token_index": {
+          "compared": 68,
+          "median_wall_seconds": 0.00033691999851725996
+        }
+      },
+      "candidate_recall": 1.0,
+      "retained_candidates": 5,
+      "reference_candidates": 5
+    },
+    {
+      "size": 1000,
+      "cold": {
+        "full_scan": {
+          "compared": 999,
+          "median_wall_seconds": 0.19184304600639734,
+          "median_peak_bytes": 6733544
+        },
+        "token_index": {
+          "compared": 620,
+          "median_wall_seconds": 0.19950412699836306,
+          "median_peak_bytes": 7594225
+        }
+      },
+      "warm": {
+        "full_scan": {
+          "compared": 999,
+          "median_wall_seconds": 0.019084723011474125
+        },
+        "token_index": {
+          "compared": 620,
+          "median_wall_seconds": 0.0033159779995912686
+        }
+      },
+      "candidate_recall": 1.0,
+      "retained_candidates": 5,
+      "reference_candidates": 5
+    },
+    {
+      "size": 5000,
+      "cold": {
+        "full_scan": {
+          "compared": 4999,
+          "median_wall_seconds": 0.94987196099828,
+          "median_peak_bytes": 32690777
+        },
+        "token_index": {
+          "compared": 3100,
+          "median_wall_seconds": 1.038158449009643,
+          "median_peak_bytes": 45229464
+        }
+      },
+      "warm": {
+        "full_scan": {
+          "compared": 4999,
+          "median_wall_seconds": 0.0922646090039052
+        },
+        "token_index": {
+          "compared": 3100,
+          "median_wall_seconds": 0.017340891005005687
+        }
+      },
+      "candidate_recall": 1.0,
+      "retained_candidates": 5,
+      "reference_candidates": 5
+    }
+  ]
+}

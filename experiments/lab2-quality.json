@@ -1,0 +1,306 @@
+{
+  "analyzer_version": "1.0",
+  "index_version": "1.0",
+  "query_token_limit": 3,
+  "config_hashes": {
+    "assignment-01": "15f3fde7e6f71d7ab25d5c5d3576e4f59484626964c897c9bebece392c0ddb22",
+    "assignment-02": "9e7baeed38b62554abbabb214392c037f75f0b7ed025358bfbbad3dae33eb6cb"
+  },
+  "review_threshold": 0.47,
+  "threshold_selection": "max_full_scan_tuning_f1_grid_0.01_tie_highest_threshold",
+  "sets": {
+    "tuning": {
+      "pair_count": 40,
+      "full_scan": {
+        "tp": 24,
+        "fp": 0,
+        "tn": 16,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "undefined": 0,
+        "undefined_rate": 0.0
+      },
+      "token_index": {
+        "tp": 22,
+        "fp": 0,
+        "tn": 16,
+        "fn": 2,
+        "precision": 1.0,
+        "recall": 0.9166666666666666,
+        "f1": 0.9565217391304348,
+        "undefined": 16,
+        "undefined_rate": 0.4
+      },
+      "filtered_out": 16
+    },
+    "evaluation": {
+      "pair_count": 40,
+      "full_scan": {
+        "tp": 24,
+        "fp": 0,
+        "tn": 16,
+        "fn": 0,
+        "precision": 1.0,
+        "recall": 1.0,
+        "f1": 1.0,
+        "undefined": 0,
+        "undefined_rate": 0.0
+      },
+      "token_index": {
+        "tp": 23,
+        "fp": 0,
+        "tn": 16,
+        "fn": 1,
+        "precision": 1.0,
+        "recall": 0.9583333333333334,
+        "f1": 0.9787234042553191,
+        "undefined": 8,
+        "undefined_rate": 0.2
+      },
+      "filtered_out": 8
+    }
+  },
+  "candidate_recall": {
+    "top_k": 5,
+    "queries": 16,
+    "retained": 54,
+    "reference_count": 80,
+    "recall": 0.675,
+    "missed_candidates": {
+      "squares-list-exact_copy": [
+        "squares-reduce-exact_copy",
+        "squares-reduce-original"
+      ],
+      "squares-list-formatting": [
+        "squares-reduce-exact_copy",
+        "squares-reduce-original"
+      ],
+      "squares-list-original": [
+        "squares-reduce-exact_copy",
+        "squares-reduce-original"
+      ],
+      "squares-list-rename": [
+        "squares-reduce-exact_copy",
+        "squares-reduce-original"
+      ],
+      "squares-reduce-exact_copy": [
+        "squares-list-exact_copy",
+        "squares-list-formatting"
+      ],
+      "squares-reduce-formatting": [
+        "squares-list-exact_copy",
+        "squares-list-formatting"
+      ],
+      "squares-reduce-original": [
+        "squares-list-exact_copy",
+        "squares-list-formatting"
+      ],
+      "squares-reduce-rename": [
+        "squares-list-exact_copy",
+        "squares-list-formatting"
+      ],
+      "words-dict-exact_copy": [
+        "words-counter-exact_copy",
+        "words-counter-formatting"
+      ],
+      "words-dict-formatting": [
+        "words-counter-exact_copy",
+        "words-counter-formatting",
+        "words-dict-exact_copy",
+        "words-dict-original",
+        "words-dict-rename"
+      ],
+      "words-dict-original": [
+        "words-counter-exact_copy",
+        "words-counter-formatting"
+      ],
+      "words-dict-rename": [
+        "words-counter-exact_copy"
+      ]
+    }
+  },
+  "examples": [
+    {
+      "left_id": "squares-list-original",
+      "right_id": "squares-reduce-original",
+      "assignment_id": "assignment-01",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1791044776119403,
+      "token_index": null,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "squares-list-original",
+      "right_id": "squares-reduce-exact_copy",
+      "assignment_id": "assignment-01",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1791044776119403,
+      "token_index": null,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "squares-list-exact_copy",
+      "right_id": "squares-reduce-rename",
+      "assignment_id": "assignment-01",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1791044776119403,
+      "token_index": null,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "squares-list-formatting",
+      "right_id": "squares-reduce-original",
+      "assignment_id": "assignment-01",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1791044776119403,
+      "token_index": null,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "squares-list-rename",
+      "right_id": "squares-reduce-exact_copy",
+      "assignment_id": "assignment-01",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1791044776119403,
+      "token_index": null,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "squares-list-rename",
+      "right_id": "squares-reduce-rename",
+      "assignment_id": "assignment-01",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1791044776119403,
+      "token_index": 0.1791044776119403,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-dict-formatting",
+      "right_id": "words-dict-rename",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": true,
+      "template_only": false,
+      "full_scan": 0.49019607843137253,
+      "token_index": null,
+      "full_scan_review_required": true,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-counter-original",
+      "right_id": "words-dict-original",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1282051282051282,
+      "token_index": 0.1282051282051282,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-counter-original",
+      "right_id": "words-dict-exact_copy",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1282051282051282,
+      "token_index": 0.1282051282051282,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-counter-exact_copy",
+      "right_id": "words-dict-rename",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1282051282051282,
+      "token_index": 0.1282051282051282,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-counter-formatting",
+      "right_id": "words-dict-original",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1282051282051282,
+      "token_index": 0.1282051282051282,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-counter-rename",
+      "right_id": "words-dict-exact_copy",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1282051282051282,
+      "token_index": 0.1282051282051282,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-counter-rename",
+      "right_id": "words-dict-rename",
+      "assignment_id": "assignment-02",
+      "split": "evaluation",
+      "derivation_relation": false,
+      "template_only": true,
+      "full_scan": 0.1891891891891892,
+      "token_index": 0.1891891891891892,
+      "full_scan_review_required": false,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "squares-map-formatting",
+      "right_id": "squares-map-rename",
+      "assignment_id": "assignment-01",
+      "split": "tuning",
+      "derivation_relation": true,
+      "template_only": false,
+      "full_scan": 0.6521739130434783,
+      "token_index": null,
+      "full_scan_review_required": true,
+      "token_index_review_required": false
+    },
+    {
+      "left_id": "words-sort-formatting",
+      "right_id": "words-sort-rename",
+      "assignment_id": "assignment-02",
+      "split": "tuning",
+      "derivation_relation": true,
+      "template_only": false,
+      "full_scan": 0.47540983606557374,
+      "token_index": null,
+      "full_scan_review_required": true,
+      "token_index_review_required": false
+    }
+  ]
+}

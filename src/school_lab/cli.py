@@ -35,6 +35,8 @@ def build_parser() -> argparse.ArgumentParser:
     compare_cmd.add_argument("--assignments", type=Path, required=True, help="assignments.json")
     compare_cmd.add_argument("--submission-id", required=True, help="Идентификатор исходной сдачи")
     compare_cmd.add_argument("--top-k", type=int, default=5, help="Максимальное число кандидатов")
+    compare_cmd.add_argument("--index", action="store_true", help="Отобрать кандидатов по индексу токенов")
+    compare_cmd.add_argument("--threshold", type=float, help="Порог ручной проверки от 0 до 1")
     return parser
 
 
@@ -83,9 +85,13 @@ def _cmd_analyze(path: Path, assignments_path: Path, analyzers: list[str] | None
     return 1 if summary.errors or analysis_errors else 0
 
 
-def _cmd_compare(path: Path, assignments_path: Path, submission_id: str, k: int) -> int:
+def _cmd_compare(
+    path: Path, assignments_path: Path, submission_id: str, k: int, use_index: bool, threshold: float | None,
+) -> int:
     if k <= 0:
         return _fail("invalid_top_k", "top-k должно быть положительным")
+    if threshold is not None and not 0 <= threshold <= 1:
+        return _fail("invalid_threshold", "Порог ручной проверки должен быть от 0 до 1")
     try:
         assignments = load_assignments(assignments_path)
     except SubmissionError as exc:
@@ -100,7 +106,7 @@ def _cmd_compare(path: Path, assignments_path: Path, submission_id: str, k: int)
         return _fail("source_unavailable", str(exc))
 
     try:
-        report = app.compare(submission_id, k=k)
+        report = app.compare(submission_id, k=k, use_index=use_index, review_threshold=threshold)
     except AnalysisFailure as exc:
         _print({"import": summary.to_dict(), "comparison_error": str(exc)})
         return 1
@@ -113,7 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "import":
         return _cmd_import(args.path)
     if args.command == "compare":
-        return _cmd_compare(args.path, args.assignments, args.submission_id, args.top_k)
+        return _cmd_compare(args.path, args.assignments, args.submission_id, args.top_k, args.index, args.threshold)
     return _cmd_analyze(args.path, args.assignments, args.analyzers)
 
 
