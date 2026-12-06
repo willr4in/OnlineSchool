@@ -15,10 +15,11 @@ from school_lab.adapters.api import SubmissionApi
 from school_lab.adapters.memory import InMemorySubmissionRepository
 from school_lab.domain.analysis import AnalysisContext
 from school_lab.domain.errors import AnalysisFailure
-from school_lab.domain.models import AnalysisReport, Assignment
+from school_lab.domain.models import AnalysisReport, Assignment, Submission
 from school_lab.services.analysis import AnalysisService, AnalyzerFactory, AnalyzerRegistry
 from school_lab.services.intake import ImportSummary, SubmissionService, import_source
 from school_lab.services.ports import SubmissionSource
+from school_lab.services.similarity import SimilarityReport, SimilarityService
 
 BUILTIN_ANALYZERS: Mapping[str, AnalyzerFactory] = MappingProxyType({
     "length": LengthAnalyzer,
@@ -43,17 +44,22 @@ class Application:
     analysis_service: AnalysisService
     api: SubmissionApi
     assignments: Mapping[str, Assignment]
+    similarity_service: SimilarityService
 
     def import_from(self, source: SubmissionSource) -> ImportSummary:
         return import_source(source, self.submission_service)
 
-    def context_for(self, submission_id: str) -> AnalysisContext:
+    def _submission_and_assignment(self, submission_id: str) -> tuple[Submission, Assignment]:
         submission = self.repository.get(submission_id)
         if submission is None:
             raise AnalysisFailure(f"Сдача {submission_id!r} не принята")
         assignment = self.assignments.get(submission.assignment_id)
         if assignment is None:
             raise AnalysisFailure(f"Неизвестное задание {submission.assignment_id!r}")
+        return submission, assignment
+
+    def context_for(self, submission_id: str) -> AnalysisContext:
+        _, assignment = self._submission_and_assignment(submission_id)
         return AnalysisContext(
             assignment,
             mode=self.config.mode,
@@ -63,6 +69,10 @@ class Application:
 
     def analyze(self, submission_id: str, analyzer_name: str) -> AnalysisReport:
         return self.analysis_service.run(submission_id, analyzer_name, self.context_for(submission_id))
+
+    def compare(self, submission_id: str, *, k: int) -> SimilarityReport:
+        submission, assignment = self._submission_and_assignment(submission_id)
+        return self.similarity_service.top_matches(submission, assignment, self.repository, k=k)
 
 
 def build_application(
@@ -84,4 +94,5 @@ def build_application(
         analysis_service=AnalysisService(repository, registry),
         api=SubmissionApi(submission_service),
         assignments=dict(assignments or {}),
+        similarity_service=SimilarityService(),
     )

@@ -29,6 +29,12 @@ def build_parser() -> argparse.ArgumentParser:
     analyze_cmd.add_argument(
         "--analyzer", action="append", dest="analyzers", help="Имя анализатора (по умолчанию — все)"
     )
+
+    compare_cmd = commands.add_parser("compare", help="Найти похожие сдачи того же задания")
+    compare_cmd.add_argument("path", type=Path)
+    compare_cmd.add_argument("--assignments", type=Path, required=True, help="assignments.json")
+    compare_cmd.add_argument("--submission-id", required=True, help="Идентификатор исходной сдачи")
+    compare_cmd.add_argument("--top-k", type=int, default=5, help="Максимальное число кандидатов")
     return parser
 
 
@@ -77,10 +83,37 @@ def _cmd_analyze(path: Path, assignments_path: Path, analyzers: list[str] | None
     return 1 if summary.errors or analysis_errors else 0
 
 
+def _cmd_compare(path: Path, assignments_path: Path, submission_id: str, k: int) -> int:
+    if k <= 0:
+        return _fail("invalid_top_k", "top-k должно быть положительным")
+    try:
+        assignments = load_assignments(assignments_path)
+    except SubmissionError as exc:
+        return _fail("invalid_assignments", f"{exc.field}: {exc.message}")
+    except (OSError, UnicodeError) as exc:
+        return _fail("source_unavailable", str(exc))
+
+    app = build_application(assignments)
+    try:
+        summary = app.import_from(JSONLSource(path))
+    except (OSError, UnicodeError) as exc:
+        return _fail("source_unavailable", str(exc))
+
+    try:
+        report = app.compare(submission_id, k=k)
+    except AnalysisFailure as exc:
+        _print({"import": summary.to_dict(), "comparison_error": str(exc)})
+        return 1
+    _print({"import": summary.to_dict(), "comparison": asdict(report)})
+    return 1 if summary.errors else 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "import":
         return _cmd_import(args.path)
+    if args.command == "compare":
+        return _cmd_compare(args.path, args.assignments, args.submission_id, args.top_k)
     return _cmd_analyze(args.path, args.assignments, args.analyzers)
 
 

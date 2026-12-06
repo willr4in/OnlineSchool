@@ -3,29 +3,12 @@
 from school_lab.domain.analysis import AnalysisContext, make_report
 from school_lab.domain.errors import AnalysisFailure
 from school_lab.domain.models import AnalysisReport, Evidence, EvidenceField, Finding, Submission
+from school_lab.domain.templates import template_ranges as template_ranges
 
 
 def nonempty_line_numbers(text: str) -> tuple[int, ...]:
     """Номера (с 1) непустых строк исходного текста; сам текст не изменяется."""
     return tuple(number for number, line in enumerate(text.splitlines(), start=1) if line.strip())
-
-
-def template_ranges(source: str, template: str) -> tuple[tuple[int, int], ...]:
-    """Включительные диапазоны строк source, точно совпадающих с блоком строк template.
-
-    Сравнение без нормализации пробелов; завершающий перевод строки не создаёт
-    лишнюю строку (splitlines). Пустой шаблон не совпадает ни с чем.
-    """
-    if not template.strip():
-        return ()
-    source_lines = source.splitlines()
-    template_lines = template.splitlines()
-    width = len(template_lines)
-    return tuple(
-        (index + 1, index + width)
-        for index in range(len(source_lines) - width + 1)
-        if source_lines[index : index + width] == template_lines
-    )
 
 
 def _line_evidence(submission_id: str, field: EvidenceField, numbers: tuple[int, ...]) -> tuple[Evidence, ...]:
