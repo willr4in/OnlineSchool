@@ -6,18 +6,20 @@ BUILTIN_ANALYZERS — неизменяемая таблица (MappingProxyType)
 """
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Literal
 
 from school_lab.adapters.analyzers import LengthAnalyzer, TemplateAnalyzer
 from school_lab.adapters.api import SubmissionApi
 from school_lab.adapters.memory import InMemorySubmissionRepository
+from school_lab.adapters.process_analysis import run_in_process
 from school_lab.domain.analysis import AnalysisContext
 from school_lab.domain.errors import AnalysisFailure
 from school_lab.domain.models import AnalysisReport, Assignment, Submission
-from school_lab.services.analysis import AnalysisService, AnalyzerFactory, AnalyzerRegistry
+from school_lab.services.analysis import AnalysisService, AnalysisWork, AnalyzerFactory, AnalyzerRegistry
 from school_lab.services.intake import ImportSummary, SubmissionService, import_source
+from school_lab.services.jobs import AnalysisJobService, AnalysisRunner
 from school_lab.services.ports import SubmissionSource
 from school_lab.services.similarity import SimilarityReport, SimilarityService
 
@@ -69,6 +71,23 @@ class Application:
 
     def analyze(self, submission_id: str, analyzer_name: str) -> AnalysisReport:
         return self.analysis_service.run(submission_id, analyzer_name, self.context_for(submission_id))
+
+    def create_job_service(
+        self,
+        *,
+        concurrency_limit: int = 3,
+        queue_limit: int = 20,
+        timeout_seconds: float = 10.0,
+        runner: AnalysisRunner = run_in_process,
+    ) -> AnalysisJobService:
+        def prepare(submission_id: str, analyzer_id: str) -> AnalysisWork:
+            context = replace(self.context_for(submission_id), submissions=None)
+            return self.analysis_service.prepare(submission_id, analyzer_id, context)
+
+        return AnalysisJobService(
+            prepare, runner, concurrency_limit=concurrency_limit, queue_limit=queue_limit,
+            timeout_seconds=timeout_seconds,
+        )
 
     def compare(
         self,
