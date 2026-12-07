@@ -5,6 +5,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from functools import partial
+from logging import getLogger
 from math import isfinite
 from types import TracebackType
 from typing import Self
@@ -19,7 +20,9 @@ from school_lab.services.analysis import AnalysisWork
 
 AnalysisRunner = Callable[[AnalysisWork], Awaitable[AnalysisReport]]
 PrepareAnalysis = Callable[[str, str], AnalysisWork]
+SaveTransition = Callable[[AnalysisJob, AnalysisReport | None], Awaitable[None]]
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
+logger = getLogger(__name__)
 
 
 class JobQueueFull(Exception):
@@ -40,12 +43,13 @@ class _Record:
 class AnalysisJobService:
     def __init__(
         self,
-        prepare: PrepareAnalysis,
+        prepare: PrepareAnalysis | None,
         runner: AnalysisRunner,
         *,
         concurrency_limit: int,
         queue_limit: int,
         timeout_seconds: float,
+        save_transition: SaveTransition | None = None,
     ) -> None:
         if concurrency_limit < 1 or queue_limit < 0:
             raise ValueError("concurrency_limit должен быть положительным, queue_limit — неотрицательным")
@@ -56,6 +60,7 @@ class AnalysisJobService:
         self.timeout_seconds = timeout_seconds
         self._prepare = prepare
         self._runner = runner
+        self._save_transition = save_transition
         self._pending: OrderedDict[str, AnalysisWork] = OrderedDict()
         self._active: dict[str, asyncio.Task[None]] = {}
         self._records: dict[str, _Record] = {}
@@ -70,15 +75,32 @@ class AnalysisJobService:
             raise RuntimeError("Исполнитель привязан к другому event loop")
         return loop
 
-    def submit(self, submission_id: str, analyzer_id: str) -> AnalysisJob:
-        loop = self._running_loop()
+    def check_capacity(self) -> None:
+        self._running_loop()
         if self._closed:
             raise JobServiceClosed("Исполнитель остановлен")
-        if len(self._active) >= self.concurrency_limit and len(self._pending) >= self.queue_limit:
+        if self._is_full():
             raise JobQueueFull("Очередь анализа заполнена")
 
+    def _is_full(self) -> bool:
+        return len(self._active) >= self.concurrency_limit and len(self._pending) >= self.queue_limit
+
+    async def wait_for_capacity(self) -> None:
+        while self._is_full() and not self._closed:
+            await asyncio.wait(tuple(self._active.values()), return_when=asyncio.FIRST_COMPLETED)
+        self.check_capacity()
+
+    def submit(self, submission_id: str, analyzer_id: str) -> AnalysisJob:
+        self.check_capacity()
+        if self._prepare is None:
+            raise RuntimeError("Исполнитель принимает только подготовленные задания")
         work = self._prepare(submission_id, analyzer_id)
-        job = AnalysisJob(
+        job = self.new_job(work)
+        self.enqueue(job, work)
+        return job
+
+    def new_job(self, work: AnalysisWork) -> AnalysisJob:
+        return AnalysisJob(
             job_id=uuid4().hex,
             submission_id=work.submission.submission_id,
             submission_hash=submission_hash(work.submission),
@@ -89,10 +111,15 @@ class AnalysisJobService:
             timeout_seconds=self.timeout_seconds,
             queued_at=utc_now().isoformat(),
         )
+
+    def enqueue(self, job: AnalysisJob, work: AnalysisWork) -> None:
+        self.check_capacity()
+        if job.status != "pending" or job.job_id in self._records:
+            raise ValueError("Можно поставить только новое ожидающее задание")
+        loop = self._running_loop()
         self._records[job.job_id] = _Record(job, loop.create_future())
         self._pending[job.job_id] = work
         self._dispatch()
-        return job
 
     def get(self, job_id: str) -> AnalysisJob | None:
         record = self._records.get(job_id)
@@ -121,6 +148,8 @@ class AnalysisJobService:
         self._finish(record, "cancelled")
         if self._pending.pop(job_id, None) is not None:
             record.done.set_result(record.job)
+            if self._save_transition is not None:
+                del self._records[job_id]
         elif task is not None:
             task.cancel()
         return record.job
@@ -160,6 +189,8 @@ class AnalysisJobService:
         record.job = replace(record.job, status="running", started_at=utc_now().isoformat())
         deadline = asyncio.timeout(record.job.timeout_seconds)
         try:
+            if self._save_transition is not None:
+                await self._save_transition(record.job, None)
             async with deadline:
                 report = await self._runner(work)
                 if (
@@ -184,6 +215,21 @@ class AnalysisJobService:
             if record.job.status not in TERMINAL:
                 record.report = report
                 self._finish(record, "succeeded")
+        finally:
+            if self._save_transition is not None and (not self._closed or record.job.status != "cancelled"):
+                await self._persist_finish(record, self._save_transition)
+
+    async def _persist_finish(self, record: _Record, save: SaveTransition) -> None:
+        try:
+            await save(record.job, record.report)
+        except Exception:
+            logger.exception("Не удалось сохранить состояние задания %s", record.job.job_id)
+            record.report = None
+            record.job = replace(record.job, status="failed", error="Не удалось сохранить результат анализа")
+            try:
+                await save(record.job, None)
+            except Exception:
+                logger.exception("Не удалось сохранить ошибку задания %s", record.job.job_id)
 
     def _retire(self, job_id: str, task: asyncio.Task[None]) -> None:
         del self._active[job_id]
@@ -191,6 +237,8 @@ class AnalysisJobService:
         if task.cancelled():
             self._finish(record, "cancelled")
         record.done.set_result(record.job)
+        if self._save_transition is not None:
+            del self._records[job_id]
         self._dispatch()
 
     @staticmethod

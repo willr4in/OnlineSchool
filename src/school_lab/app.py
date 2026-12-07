@@ -104,6 +104,13 @@ class Application:
         )
 
 
+def build_registry(extra_analyzers: Mapping[str, AnalyzerFactory] | None = None) -> AnalyzerRegistry:
+    registry = AnalyzerRegistry()
+    for name, factory in {**BUILTIN_ANALYZERS, **(extra_analyzers or {})}.items():
+        registry.register(name, factory)
+    return registry
+
+
 def build_application(
     assignments: Mapping[str, Assignment] | None = None,
     *,
@@ -111,9 +118,7 @@ def build_application(
     extra_analyzers: Mapping[str, AnalyzerFactory] | None = None,
 ) -> Application:
     repository = InMemorySubmissionRepository()
-    registry = AnalyzerRegistry()
-    for name, factory in {**BUILTIN_ANALYZERS, **(extra_analyzers or {})}.items():
-        registry.register(name, factory)
+    registry = build_registry(extra_analyzers)
     submission_service = SubmissionService(repository)
     return Application(
         config=config or AppConfig(),

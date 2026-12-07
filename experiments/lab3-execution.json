@@ -1,0 +1,39 @@
+{
+  "python": "3.12.3",
+  "platform": "Linux-7.0.0-43-generic-x86_64-with-glibc2.43",
+  "jobs_per_run": 20,
+  "cpu_rounds_per_job": 600000,
+  "repeats": 3,
+  "results": {
+    "process_sequential": {
+      "concurrency_limit": 1,
+      "median_wall_seconds": 5.311140323989093,
+      "median_throughput_jobs_per_second": 3.7656696641331426,
+      "errors_per_run": [
+        0,
+        0,
+        0
+      ]
+    },
+    "process_concurrent": {
+      "concurrency_limit": 3,
+      "median_wall_seconds": 1.9477631140034646,
+      "median_throughput_jobs_per_second": 10.268189112017666,
+      "errors_per_run": [
+        0,
+        0,
+        0
+      ]
+    },
+    "thread_comparison": {
+      "concurrency_limit": 3,
+      "median_wall_seconds": 1.5682641309977043,
+      "median_throughput_jobs_per_second": 12.752953794381769,
+      "errors_per_run": [
+        0,
+        0,
+        0
+      ]
+    }
+  }
+}
