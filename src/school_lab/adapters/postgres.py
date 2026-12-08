@@ -30,6 +30,7 @@ from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from school_lab.domain.analysis import AnalysisContext, utc_now
+from school_lab.domain.decisions import TeacherDecision
 from school_lab.domain.errors import StorageUnavailable, SubmissionError
 from school_lab.domain.hashing import submission_hash
 from school_lab.domain.jobs import AnalysisJob, JobAttempt
@@ -79,6 +80,22 @@ reports = Table(
     Column("job_id", ForeignKey("analysis_jobs.job_id"), nullable=False, unique=True),
     Column("payload", JSON, nullable=False),
 )
+decisions = Table(
+    "teacher_decisions", metadata,
+    Column("decision_id", Text, primary_key=True),
+    Column("report_id", ForeignKey("analysis_reports.report_id"), nullable=False),
+    Column("teacher_id", Text, nullable=False),
+    Column("outcome", Text, nullable=False),
+    Column("rationale", Text, nullable=False),
+    Column("created_at", DateTime(timezone=True), nullable=False),
+    CheckConstraint(
+        "outcome IN ('no_issue', 'needs_clarification', 'policy_violation')", name="ck_teacher_decisions_outcome",
+    ),
+    CheckConstraint(
+        "outcome <> 'policy_violation' OR rationale ~ '[^[:space:]]'", name="ck_teacher_decisions_rationale",
+    ),
+)
+Index("ix_teacher_decisions_report", decisions.c.report_id, decisions.c.created_at)
 attempts = Table(
     "job_attempts", metadata,
     Column("job_id", ForeignKey("analysis_jobs.job_id"), primary_key=True),
@@ -333,6 +350,35 @@ class PostgresStorage:
                 .order_by(jobs.c.finished_at, reports.c.report_id)
             )
             return [dict(payload) for payload in result.scalars()]
+
+    async def get_report_submission(self, report_id: str) -> Submission | None:
+        async with self._sessions() as session:
+            result = await session.execute(
+                select(submissions.c.payload).join(jobs, jobs.c.submission_id == submissions.c.submission_id)
+                .join(reports, reports.c.job_id == jobs.c.job_id)
+                .where(reports.c.report_id == report_id, jobs.c.status == "succeeded")
+            )
+            payload = result.scalar_one_or_none()
+        return parse_submission(payload) if payload is not None else None
+
+    async def add_decision(self, decision: TeacherDecision) -> None:
+        values = {**asdict(decision), "created_at": datetime.fromisoformat(decision.created_at)}
+        async with self._sessions.begin() as session:
+            await session.execute(insert(decisions).values(**values))
+
+    async def list_decisions(self, report_id: str) -> list[TeacherDecision]:
+        async with self._sessions() as session:
+            rows = (await session.execute(
+                select(decisions).where(decisions.c.report_id == report_id)
+                .order_by(decisions.c.created_at, decisions.c.decision_id)
+            )).mappings()
+            return [
+                TeacherDecision(
+                    row["decision_id"], row["report_id"], row["teacher_id"], row["outcome"],
+                    row["rationale"], row["created_at"].isoformat(),
+                )
+                for row in rows
+            ]
 
     async def recover(self) -> list[PendingAnalysis]:
         async with self._sessions.begin() as session:

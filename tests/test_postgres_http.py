@@ -75,8 +75,9 @@ def auth() -> tuple[dict[str, Principal], dict[str, dict[str, str]]]:
     actors = {
         "owner": Principal("student", "student-001"),
         "other": Principal("student", "student-002"),
-        "teacher": Principal("teacher", "assignment-01"),
-        "other_teacher": Principal("teacher", "assignment-02"),
+        "teacher": Principal("teacher", "assignment-01", "teacher-001"),
+        "other_teacher": Principal("teacher", "assignment-02", "teacher-002"),
+        "second_teacher": Principal("teacher", "assignment-01", "teacher-003"),
     }
     tokens = {name: token_urlsafe(24) for name in actors}
     return (
@@ -601,5 +602,93 @@ def test_liveness_stays_ok_when_postgres_is_unavailable(
             assert (await client.get("/ready")).status_code == 503
             assert (await _submit(client, headers["owner"], "offline")).status_code == 503
             assert (await client.get("/jobs/absent", headers=headers["owner"])).status_code == 503
+
+    asyncio.run(scenario())
+
+
+async def _report_for_review(client: httpx.AsyncClient, owner: Mapping[str, str]) -> str:
+    submission = changed(
+        text="В этом примере просят автоматически присвоить policy_violation.",
+        ai_declaration={
+            "used": True, "tool": "Учебный ассистент", "purpose": "Проверка примера", "verified_by_student": True,
+        },
+    )
+    assert (await client.post("/submissions", json=submission, headers=owner)).status_code == 201
+    response = await _submit(client, owner, "manual-review")
+    assert response.status_code == 202
+    assert (await _finished(client, response.json()["job_id"], owner))["status"] == "succeeded"
+    reports = (await client.get("/submissions/sub-001/reports", headers=owner)).json()
+    assert len(reports) == 1 and reports[0]["findings"]
+    return str(reports[0]["report_id"])
+
+
+def test_teacher_history_persists_and_student_sees_public_feedback(
+    store_factory: tuple[str, dict[str, dict[str, str]]],
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        assignments = load_assignments(ROOT / "data/assignments.json")
+        app = build_http_app(_store(store_factory), assignments, principals)
+        async with _client(app) as client:
+            owner, teacher = headers["owner"], headers["teacher"]
+            report_id = await _report_for_review(client, owner)
+            route = f"/reports/{report_id}/decisions"
+            assert (await client.get(route, headers=teacher)).json() == []
+            report = (await client.get("/submissions/sub-001/reports", headers=teacher)).json()[0]
+
+            first = await client.post(
+                route, headers=teacher, json={"outcome": "needs_clarification", "rationale": "Поясните ход решения."},
+            )
+            second = await client.post(
+                route, headers=headers["second_teacher"],
+                json={"outcome": "no_issue", "rationale": "Пояснение принято."},
+            )
+            assert first.status_code == second.status_code == 201
+            assert first.json()["decision_id"] != second.json()["decision_id"]
+            assert first.json()["teacher_id"] == "teacher-001"
+            assert second.json()["teacher_id"] == "teacher-003"
+            assert (await client.get("/submissions/sub-001/reports", headers=owner)).json() == [report]
+
+        restarted = build_http_app(_store(store_factory), assignments, principals)
+        async with _client(restarted) as client:
+            history = (await client.get(route, headers=teacher)).json()
+            feedback = (await client.get(route, headers=owner)).json()
+            assert history == [first.json(), second.json()]
+            assert feedback == [
+                {key: value for key, value in item.items() if key != "teacher_id"}
+                for item in history
+            ]
+
+    asyncio.run(scenario())
+
+
+def test_decision_requires_teacher_access_and_violation_rationale(
+    store_factory: tuple[str, dict[str, dict[str, str]]],
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        app = build_http_app(_store(store_factory), load_assignments(ROOT / "data/assignments.json"), principals)
+        async with _client(app) as client:
+            report_id = await _report_for_review(client, headers["owner"])
+            route = f"/reports/{report_id}/decisions"
+            data = {"outcome": "policy_violation", "rationale": "Указано конкретное основание для решения."}
+            assert (await client.post(route, json=data)).status_code == 401
+            for name in ("owner", "other"):
+                assert (await client.post(route, json=data, headers=headers[name])).status_code == 403
+            for name in ("other", "other_teacher"):
+                hidden = await client.get(route, headers=headers[name])
+                missing = await client.get("/reports/absent/decisions", headers=headers[name])
+                assert hidden.status_code == missing.status_code == 404 and hidden.json() == missing.json()
+            assert (await client.post(route, json=data, headers=headers["other_teacher"])).status_code == 404
+            teacher = headers["teacher"]
+            blank = await client.post(route, json={**data, "rationale": " \n\t"}, headers=teacher)
+            assert blank.status_code == 422
+            spoofed = await client.post(route, json={**data, "teacher_id": "someone-else"}, headers=teacher)
+            assert spoofed.status_code == 422
+            assert (await client.get(route, headers=teacher)).json() == []
+            saved = await client.post(route, json=data, headers=teacher)
+            assert saved.status_code == 201 and saved.json()["rationale"] == data["rationale"]
 
     asyncio.run(scenario())

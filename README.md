@@ -84,8 +84,8 @@ python scripts/measure_jobs.py
 
 `create_job_service()` создаёт исполнитель. `submit()` ставит задание, `get()` читает
 его состояние, `get_report()` возвращает готовый отчёт, а `cancel()` отменяет задание.
-`concurrency_limit` задаёт число активных анализов, `queue_limit` — размер очереди ожидания,
-`timeout_seconds` — время на выполнение после старта. При переполнении возникает
+`concurrency_limit` задаёт число активных анализов, `queue_limit` - размер очереди ожидания,
+`timeout_seconds` - время на выполнение после старта. При переполнении возникает
 `JobQueueFull`. Выйди из `async with`, чтобы остановить исполнитель и закрыть активные процессы.
 В этом примере история хранится в памяти приложения и теряется при перезапуске.
 
@@ -100,8 +100,8 @@ export SCHOOL_LAB_DATABASE_URL="postgresql+asyncpg:///school_lab?host=/var/run/p
 alembic upgrade head
 ```
 
-Создаем локальный файл с двумя учебными токенами. У студента `subject` — это
-`student_id`, у преподавателя — `assignment_id`.
+Создаем локальный файл с двумя учебными токенами. У студента `subject` - это
+`student_id`, у преподавателя - `assignment_id`.
 
 ```bash
 export SCHOOL_LAB_AUTH_FILE="$(mktemp)"
@@ -113,7 +113,7 @@ from secrets import token_urlsafe
 
 principals = {
     token_urlsafe(24): {"role": "student", "subject": "student-001"},
-    token_urlsafe(24): {"role": "teacher", "subject": "assignment-01"},
+    token_urlsafe(24): {"role": "teacher", "subject": "assignment-01", "teacher_id": "teacher-001"},
 }
 Path(os.environ["SCHOOL_LAB_AUTH_FILE"]).write_text(json.dumps(principals), encoding="utf-8")
 PY
@@ -134,18 +134,96 @@ uvicorn school_lab.http:create_app --factory --workers 1
 
 Повтор ключа с теми же данными возвращает прежний `job_id`. Если данные изменились,
 сервер возвращает `409`. Для новой попытки после ошибки задай новый ключ.
-Студент видит свои сдачи, преподаватель — сдачи по своему заданию. Для
-постороннего объекта сервер возвращает `404`. После перезапуска ожидающие задания
-возвращаются в очередь, прерванные сохраняются в истории как `failed`.
+Студент видит свои сдачи, преподаватель - сдачи по своему заданию. Для
+постороннего объекта сервер возвращает `404`. В версии ЛР 3 после перезапуска ожидающие
+задания возвращаются в очередь, а прерванные получают `failed`. В ЛР 4 восстановление
+учитывает оставшиеся попытки.
 
 Проверки PostgreSQL создают отдельные временные схемы. У роли подключения
-должно быть право их создавать. Без `SCHOOL_LAB_TEST_DATABASE_URL` семь проверок
-PostgreSQL пропускаются.
+должно быть право их создавать. Без `SCHOOL_LAB_TEST_DATABASE_URL` тесты, которым
+нужна рабочая PostgreSQL, пропускаются.
 
 ```bash
 export SCHOOL_LAB_TEST_DATABASE_URL="$SCHOOL_LAB_DATABASE_URL"
 python -m pytest -q
 ```
+
+### ЛР 4. Повторы и диагностика
+
+Перед запуском примените `alembic upgrade head`. Миграция добавляет историю попыток
+и сохраняет уже готовые отчёты. Временный отказ анализатора и тайм-аут могут вызвать
+повтор. Некорректный Python завершает анализ с `failed` и кодом `invalid_code`.
+
+| Настройка | Значение по умолчанию |
+|---|---:|
+| `SCHOOL_LAB_MAX_ATTEMPTS` - максимум попыток одного запуска | 3 |
+| `SCHOOL_LAB_RETRY_BASE_SECONDS` - базовая задержка в секундах | 0,1 |
+| `SCHOOL_LAB_RETRY_MAX_SECONDS` - потолок задержки в секундах | 2 |
+
+`GET /live` проверяет, отвечает ли приложение, `GET /ready` - готово ли оно
+принимать анализы. `GET /jobs/{job_id}/attempts` показывает историю попыток тем,
+кому доступна сдача. `GET /diagnostics` даёт преподавателю сводку по своему заданию:
+число заданий по статусам, среднее время попытки и число повторов.
+
+В журнале один JSON-объект на событие попытки. По `correlation_id` можно найти
+строки одного запуска, по `error_code` - понять причину отказа.
+
+#### Релиз в Docker Compose
+
+Понадобятся Docker с Compose и Python 3.12. Из корня репозитория создай `.env`
+по [`.env.example`](.env.example). Команда ниже заполнит его случайными локальными
+значениями и остановится, если файл уже существует.
+
+```bash
+python3.12 - <<'PY'
+import os
+from pathlib import Path
+from secrets import token_urlsafe
+
+template = Path(".env.example").read_text(encoding="utf-8").splitlines()
+descriptor = os.open(".env", os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+    for line in template:
+        key, value = line.split("=", 1)
+        file.write(f"{key}={value or token_urlsafe(24)}\n")
+PY
+docker compose up --build --wait
+docker compose ps -a
+```
+
+Compose запускает PostgreSQL, применяет миграции сервисом `migrate` и только
+затем поднимает API. Проверка готовности API использует `/ready`.
+По умолчанию Swagger доступен по адресу `http://127.0.0.1:8000/docs`.
+Если порт занят, измени `SCHOOL_LAB_HTTP_PORT` в `.env`. Пароль базы и токены
+читаются из окружения, `.env` исключён из Git и контекста сборки.
+
+Для сквозной демонстрации выполни:
+
+```bash
+set -a
+source .env
+set +a
+python3.12 examples/release_demo.py
+```
+
+Скрипт отправляет синтетическую сдачу с декларацией об ИИ, ждёт отчёт и делает два
+запроса от имени преподавателя. Затем от имени студента выводит отчёт и историю
+обратной связи. Те же действия можно выполнить вручную в Swagger.
+
+| Метод и путь | Что делает |
+|---|---|
+| `POST /reports/{report_id}/decisions` | Записывает ручное решение. Доступен преподавателю своего задания. |
+| `GET /reports/{report_id}/decisions` | Показывает историю по доступному отчёту. Студент видит статус и обоснование. ID преподавателя виден преподавателям. |
+
+Допустимые решения - `no_issue`, `needs_clarification` и `policy_violation`.
+Для `policy_violation` требуется непустое `rationale`. Обоснование видит студент,
+поэтому сюда записывается только предназначенная ему обратная связь.
+
+`docker compose down` останавливает сервисы, а именованный том PostgreSQL
+сохраняет историю. Для повторного запуска используй тот же `.env`.
+
+Проверки GitHub Actions запускают весь набор с PostgreSQL. Локально его можно
+повторить с `SCHOOL_LAB_TEST_DATABASE_URL`, как описано в разделе ЛР 3.
 
 ## Архитектура
 
@@ -155,6 +233,7 @@ src/school_lab/
     similarity.py         токеновые признаки и Jaccard
     templates.py          общий поиск точного шаблона
     jobs.py               состояние задания
+    decisions.py          решение преподавателя по отчёту
     models.py             
     errors.py             
     validation.py         
@@ -207,10 +286,44 @@ app = build_application(assignments, config=AppConfig(config_version="2"))  # д
 | `test_app.py` | 12 | сборка из конфигурации, **подмена источника in-memory**, независимость приложений, третий анализатор, сквозной сценарий, CLI `analyze` |
 | `test_similarity.py` | 14 | Жаккар, шаблон и evidence, top-k, кеш, индекс, порог, разбиение корпуса и CLI `compare` |
 | `test_jobs.py` | 5 | 20 заданий с лимитом 3, переполнение, тайм-аут, отмена, ошибки и остановка |
-| `test_postgres_http.py` | 7 | права доступа, ключи и попытки, восстановление, лимит очереди, отмена, тайм-аут и откат транзакций |
+| `test_postgres_http.py` | 18 | HTTP, права, транзакции, восстановление, повторы, сбой базы и история решений |
+| `test_decisions.py` | 5 | обоснование нарушения, настройка ролей и параметров PostgreSQL |
+
+### ЛР 4. Проверки этапа А
+
+В [`tests/test_postgres_http.py`](tests/test_postgres_http.py) добавлено пять тестовых
+функций, которые дают девять проверок с учётом параметризации.
+
+| Тест | Проверок | Ожидаемый результат |
+|---|---:|---|
+| `test_temporary_failure_exhausts_retries_and_logs_only_safe_fields` | 1 | Три попытки, два повтора с заданными задержками. Сводка показывает повторы, журналы сохраняют код ошибки без токенов, исходника сдачи и текста исключения. |
+| `test_invalid_python_is_permanent_and_never_retried` | 2 | Сломанный синтаксис и `return` вне функции дают `invalid_code` после одной попытки. |
+| `test_restart_on_either_side_of_result_commit_preserves_attempts` | 3 | Остановка до записи даёт новую попытку с тем же `job_id`, после записи сохраняется прежний отчёт, при исчерпанном лимите задание получает `failed`. |
+| `test_result_write_retry_is_idempotent_after_rollback_or_lost_ack` | 2 | Ошибка перед `COMMIT` и потеря подтверждения после него приводят к повтору записи с тем же `report_id`. В базе остаётся один отчёт. |
+| `test_liveness_stays_ok_when_postgres_is_unavailable` | 1 | При недоступной базе `/live` возвращает `200`, а `/ready` и постановка анализа - `503`. |
+
+Чтобы увидеть эти девять проверок по отдельности, запусти PostgreSQL, задай
+`SCHOOL_LAB_DATABASE_URL` по инструкции выше и выполни:
+
+```bash
+SCHOOL_LAB_TEST_DATABASE_URL="$SCHOOL_LAB_DATABASE_URL" python -m pytest -v tests/test_postgres_http.py \
+  -k 'exhausts_retries or permanent or either_side or result_write_retry or liveness'
+```
+
+Тест недоступности PostgreSQL использует заведомо отсутствующий сокет и проходит
+без рабочей базы. Остальные восемь проверок требуют PostgreSQL.
+
+### ЛР 4. Проверки этапа Б
+
+| Тест | Ожидаемый результат |
+|---|---|
+| `test_teacher_history_persists_and_student_sees_public_feedback` | После анализа история пуста. Два преподавательских решения сохраняются после перезапуска, студент видит обратную связь, исходный отчёт сохраняется. |
+| `test_decision_requires_teacher_access_and_violation_rationale` | Чужие пользователи не читают историю и не записывают решения. Пустое обоснование нарушения и подмена ID преподавателя получают `422`. |
+| `tests/test_decisions.py` | Три варианта пустого обоснования отклоняются. Токены ролей и параметры базы читаются из окружения. |
 
 ## Отчёты
 
 - [ЛР 1 «Приём работ и расширяемые анализаторы»](REPORT.md)
 - [ЛР 2 «Анализ сходства и оценка качества»](REPORT_LAB2.md)
 - [ЛР 3 «Конкурентная обработка и состояние системы»](REPORT_LAB3.md)
+- [ЛР 4 «Надёжность интеллектуального сервиса и релиз»](REPORT_LAB4.md)

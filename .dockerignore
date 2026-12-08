@@ -1,0 +1,14 @@
+**
+!pyproject.toml
+!README.md
+!requirements-release.txt
+!alembic.ini
+!src/
+!src/**
+!migrations/
+!migrations/**
+!data/
+!data/assignments.json
+**/__pycache__/
+**/*.pyc
+**/*.egg-info/

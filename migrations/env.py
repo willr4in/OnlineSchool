@@ -1,14 +1,14 @@
 import asyncio
-import os
 
 from alembic import context
 from sqlalchemy import Connection, pool
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from school_lab.adapters.postgres import metadata
+from school_lab.adapters.settings import database_url
 
 config = context.config
-url = config.attributes.get("database_url") or os.environ["SCHOOL_LAB_DATABASE_URL"]
+url = config.attributes.get("database_url") or database_url()
 
 
 def migrate(connection: Connection) -> None:
