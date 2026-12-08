@@ -22,8 +22,6 @@ jobs:
         options: >-
           --health-cmd "pg_isready -h 127.0.0.1 -U schoollab -d school_lab_test"
           --health-interval 2s --health-timeout 3s --health-retries 20
-    env:
-      SCHOOL_LAB_TEST_DATABASE_URL: postgresql+asyncpg://schoollab@127.0.0.1:${{ job.services.postgres.ports[5432] }}/school_lab_test
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
@@ -33,3 +31,5 @@ jobs:
       - run: python scripts/build_similarity_corpus.py
       - run: ruff check . && mypy src migrations
       - run: python -m pytest -q
+        env:
+          SCHOOL_LAB_TEST_DATABASE_URL: postgresql+asyncpg://schoollab@127.0.0.1:${{ job.services.postgres.ports['5432'] }}/school_lab_test
