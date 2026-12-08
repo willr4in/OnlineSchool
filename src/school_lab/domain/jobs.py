@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 JobStatus = Literal["pending", "running", "succeeded", "failed", "timed_out", "cancelled"]
+AttemptStatus = Literal["running", "succeeded", "failed", "timed_out", "cancelled", "interrupted"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -20,3 +21,17 @@ class AnalysisJob:
     started_at: str | None = None
     finished_at: str | None = None
     error: str | None = None
+    correlation_id: str | None = None
+    max_attempts: int = 1
+    retry_at: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobAttempt:
+    job_id: str
+    attempt_no: int
+    status: AttemptStatus
+    started_at: str
+    finished_at: str | None = None
+    error_code: str | None = None
+    analyzer_version: str | None = None

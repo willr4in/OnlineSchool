@@ -23,3 +23,15 @@ class SubmissionError(Exception):
 
 class AnalysisFailure(Exception):
     """Отказ анализа: неизвестный анализатор, неверный контекст или некорректный отчёт анализатора."""
+
+
+class InvalidAnalysisCode(AnalysisFailure):
+    """Исходный Python не проходит синтаксическую проверку."""
+
+
+class TransientAnalysisError(AnalysisFailure):
+    """Временный отказ анализатора или процесса."""
+
+
+class StorageUnavailable(Exception):
+    """Временный отказ соединения или транзакции PostgreSQL."""

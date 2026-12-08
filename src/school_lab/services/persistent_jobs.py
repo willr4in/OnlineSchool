@@ -1,17 +1,19 @@
 """Постановка заданий с сохранением состояния и восстановлением очереди."""
 
 import asyncio
-from collections.abc import Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from dataclasses import dataclass, replace
 from typing import Any, Protocol
+from uuid import uuid4
 
-from school_lab.domain.analysis import AnalysisContext, utc_now
+from school_lab.domain.analysis import AnalysisContext
 from school_lab.domain.errors import AnalysisFailure
 from school_lab.domain.hashing import submission_hash
 from school_lab.domain.jobs import AnalysisJob
-from school_lab.domain.models import AnalysisReport, Assignment, Submission
+from school_lab.domain.models import Assignment, Submission
 from school_lab.services.analysis import AnalysisWork, AnalyzerRegistry
 from school_lab.services.jobs import AnalysisJobService, AnalysisRunner
+from school_lab.services.reliability import AttemptStorage, ReliableExecution, RetryPolicy
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,10 +23,10 @@ class PendingAnalysis:
     context: AnalysisContext
 
 
-class AnalysisStorage(Protocol):
+class AnalysisStorage(AttemptStorage, Protocol):
     async def find_idempotent(self, scope: str, key: str) -> AnalysisJob | None: ...
     async def add_job(self, job: AnalysisJob, context: AnalysisContext, scope: str, key: str) -> AnalysisJob: ...
-    async def save_transition(self, job: AnalysisJob, report: AnalysisReport | None) -> None: ...
+    async def fail_pending(self, job_id: str, message: str) -> None: ...
     async def cancel_job(self, job_id: str) -> AnalysisJob | None: ...
     async def recover(self) -> list[PendingAnalysis]: ...
 
@@ -53,15 +55,23 @@ class PersistentAnalysisService:
         concurrency_limit: int,
         queue_limit: int,
         timeout_seconds: float,
+        retry_policy: RetryPolicy,
+        retry_sleep: Callable[[float], Awaitable[None]],
     ) -> None:
         self._store = store
         self._assignments = assignments
         self._registry = registry
         self._submit_lock = asyncio.Lock()
+        self._retry_policy = retry_policy
+        self._execution = ReliableExecution(store, runner, retry_policy, sleep=retry_sleep)
         self._executor = AnalysisJobService(
             None, runner, concurrency_limit=concurrency_limit, queue_limit=queue_limit,
-            timeout_seconds=timeout_seconds, save_transition=store.save_transition,
+            timeout_seconds=timeout_seconds, execute_job=self._execution.run,
         )
+
+    @property
+    def recovery_required(self) -> bool:
+        return self._execution.recovery_required
 
     async def submit(self, submission: Submission, analyzer_id: str, scope: str, key: str) -> AnalysisJob:
         assignment = self._assignments.get(submission.assignment_id)
@@ -82,7 +92,9 @@ class PersistentAnalysisService:
             return await _commit_even_if_disconnected(self._save_and_enqueue(work, scope, key))
 
     async def _save_and_enqueue(self, work: AnalysisWork, scope: str, key: str) -> AnalysisJob:
-        job = await self._store.add_job(self._executor.new_job(work), work.context, scope, key)
+        new = replace(self._executor.new_job(work), max_attempts=self._retry_policy.max_attempts,
+                      correlation_id=uuid4().hex)
+        job = await self._store.add_job(new, work.context, scope, key)
         self._executor.enqueue(job, work)
         return job
 
@@ -108,9 +120,7 @@ class PersistentAnalysisService:
                     saved.submission, saved.context, job.analyzer_id, self._registry.factory(job.analyzer_id),
                 )
             except AnalysisFailure as exc:
-                await self._store.save_transition(
-                    replace(job, status="failed", finished_at=utc_now().isoformat(), error=str(exc)), None,
-                )
+                await self._store.fail_pending(job.job_id, str(exc))
                 continue
             await self._executor.wait_for_capacity()
             self._executor.enqueue(job, work)

@@ -1,4 +1,5 @@
 import asyncio
+import json
 import os
 from collections.abc import AsyncIterator, Iterator, Mapping
 from contextlib import asynccontextmanager
@@ -12,7 +13,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi import FastAPI
-from sqlalchemy import text
+from sqlalchemy import event, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import create_async_engine
 from sqlalchemy.pool import NullPool
@@ -23,13 +24,15 @@ from school_lab.adapters.http_auth import Principal
 from school_lab.adapters.postgres import PostgresStorage
 from school_lab.adapters.sources import load_assignments
 from school_lab.domain.analysis import AnalysisContext, utc_now
+from school_lab.domain.errors import StorageUnavailable, TransientAnalysisError
 from school_lab.domain.hashing import submission_hash
-from school_lab.domain.jobs import AnalysisJob
+from school_lab.domain.jobs import AnalysisJob, JobAttempt
 from school_lab.domain.models import AnalysisReport
 from school_lab.domain.validation import parse_submission
 from school_lab.http import build_http_app
 from school_lab.services.analysis import AnalysisWork
 from school_lab.services.jobs import TERMINAL
+from school_lab.services.reliability import AttemptResult, RetryPolicy
 
 from conftest import changed
 
@@ -130,6 +133,8 @@ def test_http_access_and_original_submission_are_preserved(
             data = changed()
             assert (await client.post("/submissions", json=data)).status_code == 401
             assert (await client.post("/submissions", json=data, headers=headers["other"])).status_code == 403
+            assert (await client.post("/submissions", json=changed(schema_version=9),
+                                      headers=headers["owner"])).status_code == 422
             assert (await client.post("/submissions", json=data, headers=headers["owner"])).status_code == 201
             assert (await client.post("/submissions", json=data, headers=headers["owner"])).status_code == 200
             conflict = await client.post("/submissions", json=changed(text="Другая версия"), headers=headers["owner"])
@@ -203,7 +208,7 @@ def test_same_idempotency_key_returns_failed_job_and_new_key_creates_next_attemp
     asyncio.run(scenario())
 
 
-def test_restart_keeps_reports_restores_pending_snapshot_and_marks_running_failed(
+def test_restart_keeps_reports_restores_pending_snapshot_and_retries_running(
     store_factory: tuple[str, dict[str, dict[str, str]]],
     auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
 ) -> None:
@@ -237,12 +242,14 @@ def test_restart_keeps_reports_restores_pending_snapshot_and_marks_running_faile
         new_assignments = {**assignments, "assignment-01": replace(assignment, allowed_template="print(42)")}
         restarted = build_http_app(_store(store_factory), new_assignments, principals, runner=_run_local)
         async with _client(restarted) as client:
-            old = (await client.get(f"/jobs/{running['job_id']}", headers=owner)).json()
-            assert old["status"] == "failed" and "перезапуском" in old["error"]
+            old = await _finished(client, running["job_id"], owner)
+            assert old["status"] == "succeeded"
+            attempts = (await client.get(f"/jobs/{running['job_id']}/attempts", headers=owner)).json()
+            assert [attempt["status"] for attempt in attempts] == ["interrupted", "succeeded"]
             restored = await _finished(client, pending["job_id"], owner)
             assert restored["status"] == "succeeded" and restored["config_hash"] == pending["config_hash"]
             reports = (await client.get("/submissions/sub-001/reports", headers=owner)).json()
-            assert [report["analyzer_id"] for report in reports] == ["length", "template"]
+            assert [report["analyzer_id"] for report in reports] == ["length", "template", "template"]
             assert reports[1]["findings"][0]["evidence"][0]["start_line"] == 1
             assert (await _submit(client, owner, "pending", analyzer_id="template")).status_code == 409
 
@@ -382,21 +389,217 @@ def test_succeeded_and_report_are_rolled_back_together_on_postgres_error(
                 "pending", 1, 10.0, utc_now().isoformat(),
             )
             for key in ("first", "second"):
-                queued = await store.add_job(replace(initial, job_id=key), context, "student:student-001", key)
-                running = replace(queued, status="running", started_at=utc_now().isoformat())
-                await store.save_transition(running, None)
-            first = await store.get_job("first")
+                await store.add_job(replace(initial, job_id=key), context, "student:student-001", key)
+            first = await store.begin_attempt("first", "1.0")
+            second_attempt = await store.begin_attempt("second", "1.0")
             second = await store.get_job("second")
-            assert first is not None and second is not None
-            finished_at = utc_now().isoformat()
-            await store.save_transition(replace(first, status="succeeded", finished_at=finished_at), report)
+            assert first is not None and second_attempt is not None and second is not None
+            succeeded = AttemptResult("succeeded", report=report)
+            await store.finish_attempt(first, succeeded)
             with pytest.raises(IntegrityError):
-                await store.save_transition(replace(second, status="succeeded", finished_at=finished_at), report)
+                await store.finish_attempt(second_attempt, succeeded)
             assert await store.get_job("second") == second
+            assert (await store.list_attempts("second")) == [second_attempt]
             assert [item["report_id"] for item in await store.list_reports(submission.submission_id)] == [
                 report.report_id,
             ]
         finally:
             await store.close()
+
+    asyncio.run(scenario())
+
+
+def test_temporary_failure_exhausts_retries_and_logs_only_safe_fields(
+    store_factory: tuple[str, dict[str, dict[str, str]]],
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        owner = headers["owner"]
+        private_source, private_error = token_urlsafe(24), token_urlsafe(24)
+        sleeps: list[float] = []
+
+        async def fail(_: AnalysisWork) -> AnalysisReport:
+            raise TransientAnalysisError(private_error)
+
+        async def record_sleep(delay: float) -> None:
+            sleeps.append(delay)
+
+        app = build_http_app(
+            _store(store_factory), load_assignments(ROOT / "data/assignments.json"), principals,
+            runner=fail, retry_sleep=record_sleep, retry_policy=RetryPolicy(jitter=lambda: 0.5),
+        )
+        caplog.set_level("INFO", logger="uvicorn.error.analysis")
+        async with _client(app) as client:
+            payload = changed(code=f"value = {private_source!r}")
+            assert (await client.post("/submissions", json=payload, headers=owner)).status_code == 201
+            job_id = (await _submit(client, owner, "transient")).json()["job_id"]
+            status = await _finished(client, job_id, owner)
+            assert status["status"] == "failed"
+            attempts = (await client.get(f"/jobs/{job_id}/attempts", headers=owner)).json()
+            assert [attempt["attempt_no"] for attempt in attempts] == [1, 2, 3]
+            assert all(attempt["error_code"] == "analyzer_unavailable" for attempt in attempts)
+            assert sleeps == pytest.approx([0.1125, 0.225])
+            assert (await client.get(f"/jobs/{job_id}/attempts", headers=headers["other"])).status_code == 404
+            assert (await client.get("/diagnostics", headers=owner)).status_code == 403
+            summary = (await client.get("/diagnostics", headers=headers["teacher"])).json()
+            assert summary["jobs_by_status"] == {"failed": 1} and summary["retries"] == 2
+            assert summary["average_processing_ms"] >= 0
+            other = (await client.get("/diagnostics", headers=headers["other_teacher"])).json()
+            assert other["jobs_by_status"] == {} and other["retries"] == 0
+        messages = [json.loads(record.getMessage()) for record in caplog.records
+                    if record.name == "uvicorn.error.analysis" and record.getMessage().startswith("{")]
+        assert len(messages) == 6
+        assert all(message.keys() == {
+            "correlation_id", "job_id", "attempt_no", "status", "duration_ms", "error_code", "analyzer_version",
+        } for message in messages)
+        assert {message["correlation_id"] for message in messages} == {status["correlation_id"]}
+        assert {message["analyzer_version"] for message in messages} == {"1.0"}
+        assert all(secret not in caplog.text for secret in (private_source, private_error, *principals))
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("code", ["def bad(:", "return 1"])
+def test_invalid_python_is_permanent_and_never_retried(
+    store_factory: tuple[str, dict[str, dict[str, str]]],
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
+    code: str,
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        owner = headers["owner"]
+        app = build_http_app(_store(store_factory), load_assignments(ROOT / "data/assignments.json"), principals)
+        async with _client(app) as client:
+            assert (await client.post("/submissions", json=changed(code=code), headers=owner)).status_code == 201
+            job_id = (await _submit(client, owner, "invalid-code")).json()["job_id"]
+            assert (await _finished(client, job_id, owner))["status"] == "failed"
+            attempts = (await client.get(f"/jobs/{job_id}/attempts", headers=owner)).json()
+            assert [attempt["error_code"] for attempt in attempts] == ["invalid_code"]
+            assert (await client.get("/submissions/sub-001/reports", headers=owner)).json() == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(("committed", "max_attempts"), [(False, 3), (True, 3), (False, 1)])
+def test_restart_on_either_side_of_result_commit_preserves_attempts(
+    store_factory: tuple[str, dict[str, dict[str, str]]],
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
+    committed: bool,
+    max_attempts: int,
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        owner = headers["owner"]
+        assignments = load_assignments(ROOT / "data/assignments.json")
+        store = _store(store_factory)
+        boundary = asyncio.Event()
+        original_finish = store.finish_attempt
+
+        async def stop_at_boundary(attempt: JobAttempt, result: AttemptResult) -> bool:
+            if committed:
+                await original_finish(attempt, result)
+            boundary.set()
+            await asyncio.Event().wait()
+            raise AssertionError("Исполнитель должен был остановиться")
+
+        store.finish_attempt = stop_at_boundary  # type: ignore[method-assign]
+        app = build_http_app(
+            store, assignments, principals, runner=_run_local, retry_policy=RetryPolicy(max_attempts=max_attempts),
+        )
+        async with _client(app) as client:
+            assert (await client.post("/submissions", json=changed(), headers=owner)).status_code == 201
+            job_id = (await _submit(client, owner, "crash")).json()["job_id"]
+            await asyncio.wait_for(boundary.wait(), 5)
+            response = await client.get("/submissions/sub-001/reports", headers=owner)
+            before = response.json()
+            assert len(before) == int(committed)
+
+        restarted = build_http_app(_store(store_factory), assignments, principals, runner=_run_local)
+        async with _client(restarted) as client:
+            exhausted = not committed and max_attempts == 1
+            assert (await _finished(client, job_id, owner))["status"] == ("failed" if exhausted else "succeeded")
+            replay = await _submit(client, owner, "crash")
+            assert replay.status_code == 202 and replay.json()["job_id"] == job_id
+            reports = (await client.get("/submissions/sub-001/reports", headers=owner)).json()
+            assert len(reports) == (0 if exhausted else 1)
+            if committed:
+                assert reports == before
+            attempts = (await client.get(f"/jobs/{job_id}/attempts", headers=owner)).json()
+            expected = ["succeeded"] if committed else ["interrupted"]
+            if not committed and not exhausted:
+                expected.append("succeeded")
+            assert [attempt["status"] for attempt in attempts] == expected
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("ack_lost", [False, True])
+def test_result_write_retry_is_idempotent_after_rollback_or_lost_ack(
+    store_factory: tuple[str, dict[str, dict[str, str]]],
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]],
+    ack_lost: bool,
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        owner = headers["owner"]
+        store = _store(store_factory)
+        original_finish = store.finish_attempt
+        writes: list[str] = []
+        waits: list[float] = []
+        retried = asyncio.Event()
+
+        async def wait_for_retry(delay: float) -> None:
+            waits.append(delay)
+
+        def fail_before_commit(_: object) -> None:
+            raise OSError("Тестовый сбой commit")
+
+        async def flaky_finish(attempt: JobAttempt, result: AttemptResult) -> bool:
+            assert result.report is not None
+            writes.append(result.report.report_id)
+            if len(writes) == 1 and not ack_lost:
+                event.listen(store.engine.sync_engine, "commit", fail_before_commit, once=True)
+            applied = await original_finish(attempt, result)
+            if len(writes) == 1 and ack_lost:
+                raise StorageUnavailable("Подтверждение записи потеряно")
+            if len(writes) == 2:
+                retried.set()
+            return applied
+
+        store.finish_attempt = flaky_finish  # type: ignore[method-assign]
+        app = build_http_app(
+            store, load_assignments(ROOT / "data/assignments.json"), principals, runner=_run_local,
+            retry_policy=RetryPolicy(jitter=lambda: 0), retry_sleep=wait_for_retry,
+        )
+        async with _client(app) as client:
+            assert (await client.post("/submissions", json=changed(), headers=owner)).status_code == 201
+            job_id = (await _submit(client, owner, "flaky-commit")).json()["job_id"]
+            assert (await _finished(client, job_id, owner))["status"] == "succeeded"
+            await asyncio.wait_for(retried.wait(), 5)
+            reports = (await client.get("/submissions/sub-001/reports", headers=owner)).json()
+            assert len(writes) == 2 and writes[0] == writes[1] == reports[0]["report_id"]
+            assert len(reports) == 1 and waits == [0.1]
+            attempts = (await client.get(f"/jobs/{job_id}/attempts", headers=owner)).json()
+            assert [attempt["status"] for attempt in attempts] == ["succeeded"]
+
+    asyncio.run(scenario())
+
+
+def test_liveness_stays_ok_when_postgres_is_unavailable(
+    auth: tuple[dict[str, Principal], dict[str, dict[str, str]]], tmp_path: Path,
+) -> None:
+    async def scenario() -> None:
+        principals, headers = auth
+        store = PostgresStorage(create_async_engine(
+            "postgresql+asyncpg:///postgres", connect_args={"host": str(tmp_path / "offline"), "timeout": 0.1},
+        ))
+        app = build_http_app(store, load_assignments(ROOT / "data/assignments.json"), principals)
+        async with _client(app) as client:
+            assert (await client.get("/live")).status_code == 200
+            assert (await client.get("/ready")).status_code == 503
+            assert (await _submit(client, headers["owner"], "offline")).status_code == 503
+            assert (await client.get("/jobs/absent", headers=headers["owner"])).status_code == 503
 
     asyncio.run(scenario())

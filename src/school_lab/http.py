@@ -1,27 +1,34 @@
 """FastAPI для приёма сдач и управления заданиями анализа."""
 
+import asyncio
 import os
-from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
+from functools import partial
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Response
+from fastapi import Depends, FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import DBAPIError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from school_lab.adapters.api import STRICT, SubmissionIn
 from school_lab.adapters.http_auth import Principal, load_principals
-from school_lab.adapters.postgres import PostgresStorage
+from school_lab.adapters.postgres import ExecutorBusy, PostgresStorage, is_temporary_database_error
 from school_lab.adapters.process_analysis import run_in_process
 from school_lab.adapters.sources import load_assignments
 from school_lab.app import build_registry
-from school_lab.domain.errors import AnalysisFailure, SubmissionError
-from school_lab.domain.jobs import AnalysisJob
+from school_lab.domain.errors import AnalysisFailure, StorageUnavailable, SubmissionError
+from school_lab.domain.jobs import AnalysisJob, JobAttempt
 from school_lab.domain.models import Assignment, Submission
 from school_lab.services.jobs import AnalysisRunner, JobQueueFull
 from school_lab.services.persistent_jobs import IdempotencyConflict, PersistentAnalysisService
+from school_lab.services.reliability import RetryPolicy
+
+CHECKED_RUNNER: AnalysisRunner = partial(run_in_process, check_syntax=True)
 
 
 class AnalysisIn(BaseModel):
@@ -34,30 +41,82 @@ def build_http_app(
     assignments: Mapping[str, Assignment],
     principals: Mapping[str, Principal],
     *,
-    runner: AnalysisRunner = run_in_process,
+    runner: AnalysisRunner = CHECKED_RUNNER,
     concurrency_limit: int = 3,
     queue_limit: int = 20,
     timeout_seconds: float = 10.0,
+    retry_policy: RetryPolicy | None = None,
+    retry_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
 ) -> FastAPI:
     service = PersistentAnalysisService(
         store, assignments, build_registry(), runner, concurrency_limit=concurrency_limit,
         queue_limit=queue_limit, timeout_seconds=timeout_seconds,
+        retry_policy=retry_policy or RetryPolicy(), retry_sleep=retry_sleep,
     )
+    initialized = asyncio.Event()
+
+    async def initialize(stack: AsyncExitStack) -> None:
+        async with AsyncExitStack() as lease:
+            async with asyncio.timeout(2):
+                await lease.enter_async_context(store.executor_lock())
+            await service.recover()
+            stack.push_async_callback(lease.pop_all().aclose)
+            initialized.set()
+
+    async def retry_startup(stack: AsyncExitStack) -> None:
+        while not initialized.is_set():
+            await asyncio.sleep(1)
+            try:
+                await initialize(stack)
+            except (SQLAlchemyError, OSError, TimeoutError, ExecutorBusy):
+                continue
 
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         try:
-            async with store.executor_lock():
+            async with AsyncExitStack() as stack:
+                startup = None
                 try:
-                    await service.recover()
+                    try:
+                        await initialize(stack)
+                    except (SQLAlchemyError, OSError, TimeoutError, ExecutorBusy):
+                        startup = asyncio.create_task(retry_startup(stack))
                     yield
                 finally:
+                    initialized.clear()
+                    if startup is not None:
+                        startup.cancel()
+                        await asyncio.gather(startup, return_exceptions=True)
                     await service.close()
         finally:
             await store.close()
 
     app = FastAPI(title="OnlineSchool", lifespan=lifespan)
     bearer = HTTPBearer(auto_error=False)
+
+    @app.get("/live")
+    async def live() -> dict[str, str]:
+        return {"status": "alive"}
+
+    @app.get("/ready")
+    async def ready() -> JSONResponse:
+        if initialized.is_set() and not service.recovery_required:
+            try:
+                async with asyncio.timeout(1):
+                    await store.ping()
+            except (SQLAlchemyError, OSError, TimeoutError):
+                pass
+            else:
+                return JSONResponse({"status": "ready"})
+        return JSONResponse({"status": "unready"}, status_code=503)
+
+    @app.exception_handler(DBAPIError)
+    @app.exception_handler(OSError)
+    @app.exception_handler(StorageUnavailable)
+    async def unavailable(_: Request, exc: Exception) -> JSONResponse:
+        if not is_temporary_database_error(exc):
+            raise exc
+        return JSONResponse({"detail": "Хранилище временно недоступно"}, status_code=503)
 
     def current_principal(
         credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)],
@@ -112,6 +171,8 @@ def build_http_app(
         key: Annotated[str, Header(alias="Idempotency-Key", min_length=1, max_length=128)],
         principal: Annotated[Principal, Depends(current_principal)],
     ) -> AnalysisJob:
+        if not initialized.is_set() or service.recovery_required:
+            raise HTTPException(503, "Исполнитель пока не готов принимать задания")
         submission = await visible_submission(submission_id, principal)
         if not key.strip():
             raise HTTPException(422, "Ключ идемпотентности должен быть непустым")
@@ -127,6 +188,19 @@ def build_http_app(
     @app.get("/jobs/{job_id}")
     async def get_job(job_id: str, principal: Annotated[Principal, Depends(current_principal)]) -> AnalysisJob:
         return await visible_job(job_id, principal)
+
+    @app.get("/jobs/{job_id}/attempts")
+    async def get_attempts(
+        job_id: str, principal: Annotated[Principal, Depends(current_principal)],
+    ) -> list[JobAttempt]:
+        await visible_job(job_id, principal)
+        return await store.list_attempts(job_id)
+
+    @app.get("/diagnostics")
+    async def diagnostics(principal: Annotated[Principal, Depends(current_principal)]) -> dict[str, object]:
+        if principal.role != "teacher":
+            raise HTTPException(403, "Требуется роль преподавателя")
+        return await store.summary(principal.subject)
 
     @app.get("/submissions/{submission_id}/reports")
     async def get_reports(
@@ -149,10 +223,17 @@ def build_http_app(
 def create_app() -> FastAPI:
     assignments = load_assignments(Path(os.environ.get("SCHOOL_LAB_ASSIGNMENTS", "data/assignments.json")))
     principals = load_principals(Path(os.environ["SCHOOL_LAB_AUTH_FILE"]))
-    store = PostgresStorage(create_async_engine(os.environ["SCHOOL_LAB_DATABASE_URL"], hide_parameters=True))
+    store = PostgresStorage(create_async_engine(
+        os.environ["SCHOOL_LAB_DATABASE_URL"], hide_parameters=True, connect_args={"timeout": 2}, pool_timeout=2,
+    ))
     return build_http_app(
         store, assignments, principals,
         concurrency_limit=int(os.environ.get("SCHOOL_LAB_CONCURRENCY_LIMIT", "3")),
         queue_limit=int(os.environ.get("SCHOOL_LAB_QUEUE_LIMIT", "20")),
         timeout_seconds=float(os.environ.get("SCHOOL_LAB_TIMEOUT_SECONDS", "10")),
+        retry_policy=RetryPolicy(
+            max_attempts=int(os.environ.get("SCHOOL_LAB_MAX_ATTEMPTS", "3")),
+            base_delay=float(os.environ.get("SCHOOL_LAB_RETRY_BASE_SECONDS", "0.1")),
+            max_delay=float(os.environ.get("SCHOOL_LAB_RETRY_MAX_SECONDS", "2")),
+        ),
     )

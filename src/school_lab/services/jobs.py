@@ -5,7 +5,6 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from functools import partial
-from logging import getLogger
 from math import isfinite
 from types import TracebackType
 from typing import Self
@@ -20,9 +19,8 @@ from school_lab.services.analysis import AnalysisWork
 
 AnalysisRunner = Callable[[AnalysisWork], Awaitable[AnalysisReport]]
 PrepareAnalysis = Callable[[str, str], AnalysisWork]
-SaveTransition = Callable[[AnalysisJob, AnalysisReport | None], Awaitable[None]]
+ExecuteJob = Callable[[AnalysisJob, AnalysisWork], Awaitable[None]]
 TERMINAL = frozenset({"succeeded", "failed", "timed_out", "cancelled"})
-logger = getLogger(__name__)
 
 
 class JobQueueFull(Exception):
@@ -49,7 +47,7 @@ class AnalysisJobService:
         concurrency_limit: int,
         queue_limit: int,
         timeout_seconds: float,
-        save_transition: SaveTransition | None = None,
+        execute_job: ExecuteJob | None = None,
     ) -> None:
         if concurrency_limit < 1 or queue_limit < 0:
             raise ValueError("concurrency_limit должен быть положительным, queue_limit — неотрицательным")
@@ -60,7 +58,7 @@ class AnalysisJobService:
         self.timeout_seconds = timeout_seconds
         self._prepare = prepare
         self._runner = runner
-        self._save_transition = save_transition
+        self._execute_job = execute_job
         self._pending: OrderedDict[str, AnalysisWork] = OrderedDict()
         self._active: dict[str, asyncio.Task[None]] = {}
         self._records: dict[str, _Record] = {}
@@ -148,7 +146,7 @@ class AnalysisJobService:
         self._finish(record, "cancelled")
         if self._pending.pop(job_id, None) is not None:
             record.done.set_result(record.job)
-            if self._save_transition is not None:
+            if self._execute_job is not None:
                 del self._records[job_id]
         elif task is not None:
             task.cancel()
@@ -186,11 +184,12 @@ class AnalysisJobService:
 
     async def _run(self, job_id: str, work: AnalysisWork) -> None:
         record = self._records[job_id]
+        if self._execute_job is not None:
+            await self._execute_job(record.job, work)
+            return
         record.job = replace(record.job, status="running", started_at=utc_now().isoformat())
         deadline = asyncio.timeout(record.job.timeout_seconds)
         try:
-            if self._save_transition is not None:
-                await self._save_transition(record.job, None)
             async with deadline:
                 report = await self._runner(work)
                 if (
@@ -215,29 +214,13 @@ class AnalysisJobService:
             if record.job.status not in TERMINAL:
                 record.report = report
                 self._finish(record, "succeeded")
-        finally:
-            if self._save_transition is not None and (not self._closed or record.job.status != "cancelled"):
-                await self._persist_finish(record, self._save_transition)
-
-    async def _persist_finish(self, record: _Record, save: SaveTransition) -> None:
-        try:
-            await save(record.job, record.report)
-        except Exception:
-            logger.exception("Не удалось сохранить состояние задания %s", record.job.job_id)
-            record.report = None
-            record.job = replace(record.job, status="failed", error="Не удалось сохранить результат анализа")
-            try:
-                await save(record.job, None)
-            except Exception:
-                logger.exception("Не удалось сохранить ошибку задания %s", record.job.job_id)
-
     def _retire(self, job_id: str, task: asyncio.Task[None]) -> None:
         del self._active[job_id]
         record = self._records[job_id]
         if task.cancelled():
             self._finish(record, "cancelled")
         record.done.set_result(record.job)
-        if self._save_transition is not None:
+        if self._execute_job is not None:
             del self._records[job_id]
         self._dispatch()
 
